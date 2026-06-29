@@ -4,21 +4,6 @@ import { supabase } from "./supabase";
 import type { AppState, AppUser, Energy, FocusSession, InboxItem, Mission, Project, Resource, ResourceType, Step } from "./types";
 
 const USER_ID_KEY = "focusos-user-id";
-const DAILY_PLAN_KEY = "focusos-daily-plan";
-const SKIPPED_STEPS_KEY = "focusos-skipped-steps";
-
-function readJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJson(key: string, value: unknown) {
-  localStorage.setItem(key, JSON.stringify(value));
-}
 
 function errorMessage(caught: unknown) {
   if (caught instanceof Error) return caught.message;
@@ -26,6 +11,10 @@ function errorMessage(caught: unknown) {
     return String((caught as { message?: unknown }).message);
   }
   return "Erro ao carregar dados do Supabase.";
+}
+
+function throwIfSupabaseError(error: unknown) {
+  if (error) throw error;
 }
 
 function getLocalUserId() {
@@ -46,8 +35,8 @@ function createEmptyState(user: AppUser): AppState {
     energyLogs: [],
     inbox: [],
     resources: [],
-    skippedStepIds: readJson<string[]>(SKIPPED_STEPS_KEY, []),
-    dailyPlan: readJson<AppState["dailyPlan"]>(DAILY_PLAN_KEY, undefined)
+    skippedStepIds: [],
+    dailyPlan: undefined
   };
 }
 
@@ -249,13 +238,19 @@ export function useFocusStore() {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    writeJson(DAILY_PLAN_KEY, state.dailyPlan);
-  }, [state.dailyPlan]);
-
-  useEffect(() => {
-    writeJson(SKIPPED_STEPS_KEY, state.skippedStepIds);
-  }, [state.skippedStepIds]);
+  const runMutation = useCallback(
+    async (operation: () => Promise<void>) => {
+      try {
+        setError(null);
+        await operation();
+      } catch (caught) {
+        setError(errorMessage(caught));
+        console.error(caught);
+        await refresh();
+      }
+    },
+    [refresh]
+  );
 
   const actions = useMemo(
     () => ({
@@ -272,21 +267,23 @@ export function useFocusStore() {
           availableMinutes
         };
 
-        setState((current) => ({
-          ...current,
-          energyLogs: [...current.energyLogs.filter((log) => log.date !== date), entry]
-        }));
-
-        void supabase.from("energy_logs").upsert(
-          {
-            id: entry.id,
-            user_id: entry.userId,
-            log_date: entry.date,
-            energy: entry.energy,
-            available_minutes: entry.availableMinutes
-          },
-          { onConflict: "user_id,log_date" }
-        );
+        void runMutation(async () => {
+          const { error } = await supabase.from("energy_logs").upsert(
+            {
+              id: entry.id,
+              user_id: entry.userId,
+              log_date: entry.date,
+              energy: entry.energy,
+              available_minutes: entry.availableMinutes
+            },
+            { onConflict: "user_id,log_date" }
+          );
+          throwIfSupabaseError(error);
+          setState((current) => ({
+            ...current,
+            energyLogs: [...current.energyLogs.filter((log) => log.date !== date), entry]
+          }));
+        });
       },
       setDailyPlan(plan: AppState["dailyPlan"]) {
         setState((current) => ({ ...current, dailyPlan: plan }));
@@ -295,38 +292,48 @@ export function useFocusStore() {
         setState((current) => ({ ...current, skippedStepIds: [...new Set([...current.skippedStepIds, stepId])] }));
       },
       completeStep(stepId: string) {
-        setState((current) => ({
-          ...current,
-          steps: current.steps.map((step) => (step.id === stepId ? { ...step, status: "done" } : step)),
-          skippedStepIds: current.skippedStepIds.filter((id) => id !== stepId)
-        }));
-        void supabase.from("steps").update({ status: "done" }).eq("id", stepId);
+        void runMutation(async () => {
+          const { error } = await supabase.from("steps").update({ status: "done" }).eq("id", stepId);
+          throwIfSupabaseError(error);
+          setState((current) => ({
+            ...current,
+            steps: current.steps.map((step) => (step.id === stepId ? { ...step, status: "done" } : step)),
+            skippedStepIds: current.skippedStepIds.filter((id) => id !== stepId)
+          }));
+        });
       },
       setStepRunning(stepId: string) {
-        setState((current) => ({
-          ...current,
-          steps: current.steps.map((step) => (step.id === stepId ? { ...step, status: "running" } : step))
-        }));
-        void supabase.from("steps").update({ status: "running" }).eq("id", stepId);
+        void runMutation(async () => {
+          const { error } = await supabase.from("steps").update({ status: "running" }).eq("id", stepId);
+          throwIfSupabaseError(error);
+          setState((current) => ({
+            ...current,
+            steps: current.steps.map((step) => (step.id === stepId ? { ...step, status: "running" } : step))
+          }));
+        });
       },
       finishFocusSession(session: FocusSession) {
-        setState((current) => ({
-          ...current,
-          focusSessions: [...current.focusSessions, session],
-          steps: current.steps.map((step) => (step.id === session.stepId ? { ...step, status: "done" } : step))
-        }));
-
-        void supabase.from("focus_sessions").insert({
-          id: session.id,
-          mission_id: session.missionId,
-          step_id: session.stepId,
-          started_at: session.startedAt,
-          finished_at: session.finishedAt,
-          duration: session.duration,
-          interruptions: session.interruptions,
-          notes: session.notes
+        void runMutation(async () => {
+          const [{ error: sessionError }, { error: stepError }] = await Promise.all([
+            supabase.from("focus_sessions").insert({
+              id: session.id,
+              mission_id: session.missionId,
+              step_id: session.stepId,
+              started_at: session.startedAt,
+              finished_at: session.finishedAt,
+              duration: session.duration,
+              interruptions: session.interruptions,
+              notes: session.notes
+            }),
+            supabase.from("steps").update({ status: "done" }).eq("id", session.stepId)
+          ]);
+          throwIfSupabaseError(sessionError ?? stepError);
+          setState((current) => ({
+            ...current,
+            focusSessions: [...current.focusSessions, session],
+            steps: current.steps.map((step) => (step.id === session.stepId ? { ...step, status: "done" } : step))
+          }));
         });
-        void supabase.from("steps").update({ status: "done" }).eq("id", session.stepId);
       },
       addInbox(text: string) {
         const value = text.trim();
@@ -339,13 +346,16 @@ export function useFocusStore() {
           createdAt: new Date().toISOString()
         };
 
-        setState((current) => ({ ...current, inbox: [item, ...current.inbox] }));
-        void supabase.from("inbox").insert({
-          id: item.id,
-          user_id: item.userId,
-          text: item.text,
-          processed: item.processed,
-          created_at: item.createdAt
+        void runMutation(async () => {
+          const { error } = await supabase.from("inbox").insert({
+            id: item.id,
+            user_id: item.userId,
+            text: item.text,
+            processed: item.processed,
+            created_at: item.createdAt
+          });
+          throwIfSupabaseError(error);
+          setState((current) => ({ ...current, inbox: [item, ...current.inbox] }));
         });
       },
       processInbox(item: InboxItem, projectId: string) {
@@ -370,33 +380,37 @@ export function useFocusStore() {
           createdAt: new Date().toISOString()
         };
 
-        setState((current) => ({
-          ...current,
-          inbox: current.inbox.map((entry) => (entry.id === item.id ? { ...entry, processed: true } : entry)),
-          missions: [...current.missions, mission],
-          steps: [...current.steps, step]
-        }));
-
-        void supabase.from("inbox").update({ processed: true }).eq("id", item.id);
-        void supabase.from("missions").insert({
-          id: mission.id,
-          project_id: mission.projectId,
-          title: mission.title,
-          description: mission.description,
-          context: mission.context,
-          priority: mission.priority,
-          estimated_minutes: mission.estimatedMinutes,
-          status: mission.status,
-          created_at: mission.createdAt
-        });
-        void supabase.from("steps").insert({
-          id: step.id,
-          mission_id: step.missionId,
-          title: step.title,
-          estimated_minutes: step.estimatedMinutes,
-          step_order: step.order,
-          status: step.status,
-          created_at: step.createdAt
+        void runMutation(async () => {
+          const [{ error: inboxError }, { error: missionError }, { error: stepError }] = await Promise.all([
+            supabase.from("inbox").update({ processed: true }).eq("id", item.id),
+            supabase.from("missions").insert({
+              id: mission.id,
+              project_id: mission.projectId,
+              title: mission.title,
+              description: mission.description,
+              context: mission.context,
+              priority: mission.priority,
+              estimated_minutes: mission.estimatedMinutes,
+              status: mission.status,
+              created_at: mission.createdAt
+            }),
+            supabase.from("steps").insert({
+              id: step.id,
+              mission_id: step.missionId,
+              title: step.title,
+              estimated_minutes: step.estimatedMinutes,
+              step_order: step.order,
+              status: step.status,
+              created_at: step.createdAt
+            })
+          ]);
+          throwIfSupabaseError(inboxError ?? missionError ?? stepError);
+          setState((current) => ({
+            ...current,
+            inbox: current.inbox.map((entry) => (entry.id === item.id ? { ...entry, processed: true } : entry)),
+            missions: [...current.missions, mission],
+            steps: [...current.steps, step]
+          }));
         });
       },
       addProject(title: string, context = "") {
@@ -413,16 +427,19 @@ export function useFocusStore() {
           createdAt: new Date().toISOString()
         };
 
-        setState((current) => ({ ...current, projects: [...current.projects, project] }));
-        void supabase.from("projects").insert({
-          id: project.id,
-          user_id: project.userId,
-          title: project.title,
-          context: project.context,
-          color: project.color,
-          icon: project.icon,
-          status: project.status,
-          created_at: project.createdAt
+        void runMutation(async () => {
+          const { error } = await supabase.from("projects").insert({
+            id: project.id,
+            user_id: project.userId,
+            title: project.title,
+            context: project.context,
+            color: project.color,
+            icon: project.icon,
+            status: project.status,
+            created_at: project.createdAt
+          });
+          throwIfSupabaseError(error);
+          setState((current) => ({ ...current, projects: [...current.projects, project] }));
         });
       },
       addMission(projectId: string, title: string, description = "", context = "") {
@@ -440,25 +457,31 @@ export function useFocusStore() {
           createdAt: new Date().toISOString()
         };
 
-        setState((current) => ({ ...current, missions: [...current.missions, mission] }));
-        void supabase.from("missions").insert({
-          id: mission.id,
-          project_id: mission.projectId,
-          title: mission.title,
-          description: mission.description,
-          context: mission.context,
-          priority: mission.priority,
-          estimated_minutes: mission.estimatedMinutes,
-          status: mission.status,
-          created_at: mission.createdAt
+        void runMutation(async () => {
+          const { error } = await supabase.from("missions").insert({
+            id: mission.id,
+            project_id: mission.projectId,
+            title: mission.title,
+            description: mission.description,
+            context: mission.context,
+            priority: mission.priority,
+            estimated_minutes: mission.estimatedMinutes,
+            status: mission.status,
+            created_at: mission.createdAt
+          });
+          throwIfSupabaseError(error);
+          setState((current) => ({ ...current, missions: [...current.missions, mission] }));
         });
       },
       scheduleMission(missionId: string, scheduledDate?: string) {
-        setState((current) => ({
-          ...current,
-          missions: current.missions.map((mission) => (mission.id === missionId ? { ...mission, scheduledDate } : mission))
-        }));
-        void supabase.from("missions").update({ scheduled_date: scheduledDate || null }).eq("id", missionId);
+        void runMutation(async () => {
+          const { error } = await supabase.from("missions").update({ scheduled_date: scheduledDate || null }).eq("id", missionId);
+          throwIfSupabaseError(error);
+          setState((current) => ({
+            ...current,
+            missions: current.missions.map((mission) => (mission.id === missionId ? { ...mission, scheduledDate } : mission))
+          }));
+        });
       },
       addResource(input: {
         projectId?: string;
@@ -482,17 +505,20 @@ export function useFocusStore() {
           createdAt: new Date().toISOString()
         };
 
-        setState((current) => ({ ...current, resources: [resource, ...current.resources] }));
-        void supabase.from("resources").insert({
-          id: resource.id,
-          user_id: resource.userId,
-          project_id: resource.projectId ?? null,
-          mission_id: resource.missionId ?? null,
-          title: resource.title,
-          resource_type: resource.type,
-          content: resource.content,
-          url: resource.url ?? null,
-          created_at: resource.createdAt
+        void runMutation(async () => {
+          const { error } = await supabase.from("resources").insert({
+            id: resource.id,
+            user_id: resource.userId,
+            project_id: resource.projectId ?? null,
+            mission_id: resource.missionId ?? null,
+            title: resource.title,
+            resource_type: resource.type,
+            content: resource.content,
+            url: resource.url ?? null,
+            created_at: resource.createdAt
+          });
+          throwIfSupabaseError(error);
+          setState((current) => ({ ...current, resources: [resource, ...current.resources] }));
         });
       },
       breakdownMission(missionId: string) {
@@ -518,18 +544,21 @@ export function useFocusStore() {
           }));
         if (!created.length) return;
 
-        setState((current) => ({ ...current, steps: [...current.steps, ...created] }));
-        void supabase.from("steps").insert(
-          created.map((step) => ({
-            id: step.id,
-            mission_id: step.missionId,
-            title: step.title,
-            estimated_minutes: step.estimatedMinutes,
-            step_order: step.order,
-            status: step.status,
-            created_at: step.createdAt
-          }))
-        );
+        void runMutation(async () => {
+          const { error } = await supabase.from("steps").insert(
+            created.map((step) => ({
+              id: step.id,
+              mission_id: step.missionId,
+              title: step.title,
+              estimated_minutes: step.estimatedMinutes,
+              step_order: step.order,
+              status: step.status,
+              created_at: step.createdAt
+            }))
+          );
+          throwIfSupabaseError(error);
+          setState((current) => ({ ...current, steps: [...current.steps, ...created] }));
+        });
       },
       addStep(missionId: string, title: string, estimatedMinutes = 15) {
         const value = title.trim();
@@ -545,19 +574,22 @@ export function useFocusStore() {
           createdAt: new Date().toISOString()
         };
 
-        setState((current) => ({ ...current, steps: [...current.steps, step] }));
-        void supabase.from("steps").insert({
-          id: step.id,
-          mission_id: step.missionId,
-          title: step.title,
-          estimated_minutes: step.estimatedMinutes,
-          step_order: step.order,
-          status: step.status,
-          created_at: step.createdAt
+        void runMutation(async () => {
+          const { error } = await supabase.from("steps").insert({
+            id: step.id,
+            mission_id: step.missionId,
+            title: step.title,
+            estimated_minutes: step.estimatedMinutes,
+            step_order: step.order,
+            status: step.status,
+            created_at: step.createdAt
+          });
+          throwIfSupabaseError(error);
+          setState((current) => ({ ...current, steps: [...current.steps, step] }));
         });
       }
     }),
-    [refresh, state.missions, state.steps, state.user.id]
+    [refresh, runMutation, state.missions, state.steps, state.user.id]
   );
 
   const updatePlanForNextAction = useCallback((stepId: string, missionId: string, projectId: string, reason: string) => {
